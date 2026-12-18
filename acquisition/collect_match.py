@@ -25,6 +25,8 @@ class Collector:
         self.latest = {}
         self.stop = None
         self.visited = []
+        self.processed = []
+        self.incidents = []
 
     def add(self, url, status, body, method="GET"):
         u = urlsplit(url)
@@ -51,6 +53,8 @@ class Collector:
                     row["file"] = file
                     if status == 200 and not (isinstance(payload, dict) and "error" in payload):
                         self.latest[route] = payload
+                        if not route and (not isinstance(payload, dict) or str(payload.get("event", {}).get("id")) != self.match):
+                            self.stop = "Event metadata does not match requested match"
             except (ValueError, UnicodeError):
                 pass
         self.observations.append(row)
@@ -81,15 +85,25 @@ class Collector:
                 elif any(x["status"] in DENIED for x in attempts):
                     state = "denied"
                 elif any(x["status"] == 404 for x in attempts):
-                    state = "404"
+                    state = "unavailable"
+                elif attempts and any(x["status"] is None or x["status"] >= 500 or x["status"] in (408, 425) for x in attempts):
+                    state = "technical_error"
                 elif attempts:
-                    state = "no_payload"
+                    state = "invalid"
+                elif kind == "goalkeeper-shotmap" and p.get("position") not in (None, "G"):
+                    state = "not_applicable"
                 else:
                     state = "not_observed"
                 p["resources"][kind] = state
+            p["visited"] = i in self.visited
+            p["processed"] = i in self.processed
         totals = {k: sum(p["resources"][k] == "obtained" for p in players.values())
                   for k in KINDS}
+        counts = {k: {state: sum(p["resources"][k] == state for p in players.values())
+                      for state in ("obtained", "unavailable", "not_applicable", "not_observed", "invalid", "technical_error", "denied")} for k in KINDS}
+        quality = "failed" if not self.latest else ("complete" if players and not self.stop and not self.incidents and all(p["processed"] and all(v in ("obtained", "not_applicable") for v in p["resources"].values()) for p in players.values()) else "partial")
         return {"match_id": self.match, "participants": len(players), "totals": totals,
+                "quality": quality, "resource_counts": counts, "processed": self.processed, "incidents": self.incidents,
                 "players": list(players.values()), "stop": self.stop,
                 "visited": self.visited, "responses": len(self.observations),
                 "unique_response_files": len(self.raw)}
@@ -98,7 +112,7 @@ class Collector:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         coverage = self.coverage()
-        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        with zipfile.ZipFile(path, "x", zipfile.ZIP_DEFLATED) as z:
             for name, body in self.raw.items():
                 z.writestr(name, body)
             z.writestr("coverage.json", json.dumps(coverage, ensure_ascii=False, indent=2))
@@ -191,6 +205,23 @@ def explore_player(page, card, guard, inspect_ui=False):
     return card
 
 
+def valid_match_url(url, match):
+    u = urlsplit(url)
+    fields = u.fragment.split(",")
+    fragment = {}
+    for field in fields:
+        parts = field.split(":")
+        if (len(parts) != 2 or parts[0] not in ("id", "tab")
+                or parts[0] in fragment or not parts[1]):
+            return False
+        fragment[parts[0]] = parts[1]
+    return (u.scheme == "https" and u.hostname in ("sofascore.com", "www.sofascore.com")
+            and u.port in (None, 443) and u.username is None and u.password is None
+            and bool(re.fullmatch(r"/(?:[a-z]{2}(?:-[a-z]{2})?/)?football/match/[^/]+/[^/]+/?", u.path, re.I))
+            and fragment.get("id") == str(match)
+            and ("tab" not in fragment or bool(re.fullmatch(r"[a-zA-Z0-9_-]+", fragment["tab"]))))
+
+
 def live(c, url, limit, setup_profile=False, player_id=None, inspect_ui=False):
     from playwright.sync_api import sync_playwright
     import time
@@ -231,7 +262,15 @@ def live(c, url, limit, setup_profile=False, player_id=None, inspect_ui=False):
                     body = None
                 c.add(request.url, response.status, body, request.method)
 
+            def request_failed(request):
+                u = urlsplit(request.url)
+                if (request.method == "GET" and u.hostname in ("sofascore.com", "www.sofascore.com")
+                        and (u.path == c.prefix or u.path.startswith(c.prefix + "/"))):
+                    c.observations.append({"resource": u.path[len(c.prefix):].strip("/") or "event",
+                                           "status": None, "error": str(request.failure)})
+
             page.on("requestfinished", observed)
+            page.on("requestfailed", request_failed)
 
             def guard():
                 if c.stop:
@@ -242,7 +281,7 @@ def live(c, url, limit, setup_profile=False, player_id=None, inspect_ui=False):
                 if re.search(r"verify you are human|access denied|just a moment|verifica que eres humano|acceso denegado",
                              body, re.I):
                     raise RuntimeError("Access challenge; stopped")
-                if urlsplit(page.url).path != urlsplit(url).path:
+                if not valid_match_url(page.url, c.match):
                     raise RuntimeError(
                         f"Unexpected navigation: {page.url}; stopped"
                     )
@@ -292,6 +331,8 @@ def live(c, url, limit, setup_profile=False, player_id=None, inspect_ui=False):
 
                 print("Continuando recopilación...", flush=True)
 
+            if "" not in c.latest or str(c.latest[""].get("event", {}).get("id")) != c.match:
+                raise RuntimeError("Matching event metadata unavailable")
             roster = c.roster()
 
             if player_id is not None:
@@ -312,35 +353,43 @@ def live(c, url, limit, setup_profile=False, player_id=None, inspect_ui=False):
                     break
                 guard()
                 print(f"{idx+1}/{len(roster)} {player['name']}", flush=True)
-                if player["substitute"]:
-                    target = panel.locator(f'a[href$="/{i}"]')
-                else:
-                    target = pitch.filter(has=page.locator(f'img[src*="/player/{i}/image"]'))
-                if target.count() != 1:
-                    raise RuntimeError(f"Unambiguous player control unavailable: {i}")
-                target.click(timeout=5000)
-                c.visited.append(i)
-                prefix = f"player/{i}/"
-                if not wait_for(lambda: prefix+"statistics" in c.latest
-                                  and prefix+"heatmap" in c.latest, 15):
-                    raise RuntimeError(f"Player data did not load: {i}")
-                # Other resources may be optional. Observe automatically generated traffic.
-                wait_for(lambda: prefix+"rating-breakdown" in c.latest, 5)
-                card = page.locator('[class~="elevation_3"]').filter(
-                    has=page.locator(f'a[href$="/{i}"]'))
-                card = explore_player(
-                    page, card, guard, inspect_ui
-                )
-
-                close = card.get_by_role(
-                    "button",
-                    name=re.compile("^(close|cerrar)$", re.I)
-                )
-                if close.count() != 1:
-                    raise RuntimeError(f"Player card close not found: {i}")
-                close.click(timeout=5000)
-                guard()
-                page.wait_for_timeout(1000)
+                card = None
+                try:
+                    if player["substitute"]:
+                        target = panel.locator(f'a[href$="/{i}"]')
+                    else:
+                        target = pitch.filter(has=page.locator(f'img[src*="/player/{i}/image"]'))
+                    if target.count() != 1:
+                        raise RuntimeError(f"Unambiguous player control unavailable: {i}")
+                    target.click(timeout=5000)
+                    c.visited.append(i)
+                    prefix = f"player/{i}/"
+                    # Wait for the required response; never replay individual requests.
+                    if not wait_for(lambda: prefix + "statistics" in c.latest or
+                                    any(x["resource"] == prefix + "statistics" and x["status"] == 404 for x in c.observations), 15):
+                        raise RuntimeError(f"Player statistics timeout: {i}")
+                    card = page.locator('[class~="elevation_3"]').filter(
+                        has=page.locator(f'a[href$="/{i}"]'))
+                    explore_player(page, card, guard, inspect_ui)
+                    if prefix + "statistics" in c.latest:
+                        c.processed.append(i)
+                    else:
+                        c.incidents.append({"player": i, "cause": "statistics unavailable"})
+                except Exception as exc:
+                    guard()  # Access denials and unexpected navigation always stop acquisition.
+                    c.incidents.append({"player": i, "cause": f"{type(exc).__name__}: {exc}"})
+                finally:
+                    guard()
+                    if card is None:
+                        card = page.locator('[class~="elevation_3"]').filter(
+                            has=page.locator(f'a[href$="/{i}"]'))
+                    if card.count():
+                        close = card.get_by_role("button", name=re.compile("^(close|cerrar)$", re.I))
+                        if close.count() != 1:
+                            raise RuntimeError(f"Player card close not found: {i}")
+                        close.click(timeout=5000)
+                    guard()
+                    page.wait_for_timeout(1000)
             print("Explorando secciones del partido...")
 
             visit_tabs(
@@ -375,8 +424,7 @@ def main():
         parser.error("match-id must be numeric")
     if args.url:
         u = urlsplit(args.url)
-        if u.scheme != "https" or u.hostname not in ("www.sofascore.com", "sofascore.com") or \
-                "/football/match/" not in u.path or u.fragment != "id:"+args.match_id:
+        if not valid_match_url(args.url, args.match_id):
             parser.error("Use a Sofascore football match URL with matching #id:NUMBER")
     if args.limit is not None and args.limit < 1:
         parser.error("limit must be positive")
