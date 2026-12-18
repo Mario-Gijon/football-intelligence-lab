@@ -196,7 +196,7 @@ def live(c, url, limit, setup_profile=False, player_id=None, inspect_ui=False):
     import time
 
     with sync_playwright() as pw:
-        profile = Path.home() / "football-data-lab" / "browser-profile"
+        profile = Path(__file__).resolve().parents[1] / "browser-profile"
         profile.mkdir(parents=True, exist_ok=True)
 
         print("Perfil:", profile.resolve(), flush=True)
